@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -9,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 CNY = "CNY"
 
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CCY_RE = re.compile(r"^[A-Z]{3,8}$")
 TICKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 
@@ -26,6 +28,22 @@ def validate_month(value: str) -> str:
     if not isinstance(value, str) or not MONTH_RE.match(value):
         raise ValidationFailure("month", "must match YYYY-MM")
     return value
+
+
+def validate_quote_date(value: str, field: str = "quote_date") -> str:
+    """A real calendar day in YYYY-MM-DD (rejects 2026-02-31 etc.)."""
+    if not isinstance(value, str) or not DATE_RE.match(value):
+        raise ValidationFailure(field, "must match YYYY-MM-DD")
+    try:
+        _dt.date.fromisoformat(value)
+    except ValueError:
+        raise ValidationFailure(field, "must be a real calendar date") from None
+    return value
+
+
+def month_of_quote_date(quote_date: str) -> str:
+    """The closing month (YYYY-MM) a quote day belongs to."""
+    return quote_date[:7]
 
 
 def validate_ticket(value: str) -> str:

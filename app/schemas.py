@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .models import (
     ValidationFailure,
@@ -17,6 +17,7 @@ from .models import (
     parse_quote_rates,
     validate_ccy,
     validate_month,
+    validate_quote_date,
     validate_ticket,
 )
 
@@ -113,6 +114,176 @@ class TrialRequest(BaseModel):
     @classmethod
     def _month(cls, v: str) -> str:
         return validate_month(v)
+
+
+# --------------------------------------------------------------------------- #
+# Quote-day reports (按报价日报送的整份日档) and quote-day selection.
+# The per-ticket item reuses the exact original fields: ticket_no,
+# base_ccy, quote_ccy, rate_min, rate_max.
+# --------------------------------------------------------------------------- #
+
+
+class DailyQuoteItem(QuoteFields):
+    """One ticket inside a day archive -- same fields/rules as POST /quotes."""
+
+    ticket_no: str = Field(..., examples=["Q-USD-20260630-01"])
+
+    @field_validator("ticket_no")
+    @classmethod
+    def _ticket(cls, v: str) -> str:
+        return validate_ticket(v)
+
+
+def _normalize_report_keys(data: object) -> object:
+    """Accept the common alternative spellings of the day identity / bundle."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    for alias in ("date", "report_date", "day", "quote_day"):
+        if "quote_date" not in out and alias in out:
+            out["quote_date"] = out.pop(alias)
+        else:
+            out.pop(alias, None)
+    for alias in ("items", "quote_list", "quote_items", "quotes_list"):
+        if "quotes" not in out and alias in out:
+            out["quotes"] = out.pop(alias)
+        else:
+            out.pop(alias, None)
+    return out
+
+
+def _check_day_bundle(quotes: list[DailyQuoteItem]) -> None:
+    """Whole-document rules that must hold before the atomic replace."""
+    tickets = [q.ticket_no for q in quotes]
+    duplicates = sorted({t for t in tickets if tickets.count(t) > 1})
+    if duplicates:
+        raise ValueError(
+            "duplicate ticket_no within one day report (the whole document must "
+            f"be unique per ticket): {', '.join(duplicates)}"
+        )
+
+
+class DailyReportIn(BaseModel):
+    """POST /daily-quotes: submit (or, on the same date, fully replace) a day."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quote_date: str = Field(..., examples=["2026-06-30"])
+    month: str | None = Field(default=None, examples=["2026-06"])
+    quotes: list[DailyQuoteItem] = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, data: object) -> object:
+        return _normalize_report_keys(data)
+
+    @field_validator("quote_date")
+    @classmethod
+    def _date(cls, v: str) -> str:
+        return validate_quote_date(v)
+
+    @field_validator("month")
+    @classmethod
+    def _month(cls, v: str | None) -> str | None:
+        return validate_month(v) if v is not None else v
+
+    @model_validator(mode="after")
+    def _bundle(self) -> "DailyReportIn":
+        _check_day_bundle(self.quotes)
+        return self
+
+
+class DailyReportReplaceIn(BaseModel):
+    """PUT /daily-quotes/{quote_date}: explicit same-day whole-file replacement.
+
+    The date comes from the path; an optional body ``quote_date`` must match.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    quote_date: str | None = Field(default=None)
+    month: str | None = Field(default=None)
+    quotes: list[DailyQuoteItem] = Field(..., min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, data: object) -> object:
+        return _normalize_report_keys(data)
+
+    @field_validator("quote_date")
+    @classmethod
+    def _date(cls, v: str | None) -> str | None:
+        return validate_quote_date(v) if v is not None else v
+
+    @field_validator("month")
+    @classmethod
+    def _month(cls, v: str | None) -> str | None:
+        return validate_month(v) if v is not None else v
+
+    @model_validator(mode="after")
+    def _bundle(self) -> "DailyReportReplaceIn":
+        # Path/body date consistency and month matching are enforced by the
+        # route so the error carries the addressing field.
+        _check_day_bundle(self.quotes)
+        return self
+
+
+class DaySelectRequest(BaseModel):
+    """POST /quote-days/select: month + cutoff + foreign currencies to convert."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    month: str = Field(..., examples=["2026-06"])
+    cutoff_date: str = Field(..., examples=["2026-06-30"])
+    currencies: list[str] = Field(..., min_length=1, examples=[["USD", "EUR"]])
+
+    @model_validator(mode="before")
+    @classmethod
+    def _aliases(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for alias in ("cutoff", "as_of_date", "as_of", "end_date", "date"):
+            if "cutoff_date" not in out and alias in out:
+                out["cutoff_date"] = out.pop(alias)
+            else:
+                out.pop(alias, None)
+        for alias in ("foreign_currencies", "ccys", "currency_list", "currency"):
+            if "currencies" not in out and alias in out:
+                value = out.pop(alias)
+                if isinstance(value, str):
+                    value = [c.strip() for c in value.replace(";", ",").split(",") if c.strip()]
+                out["currencies"] = value
+            else:
+                out.pop(alias, None)
+        # A bare comma-separated string under the canonical key is accepted too.
+        if isinstance(out.get("currencies"), str):
+            out["currencies"] = [
+                c.strip() for c in out["currencies"].replace(";", ",").split(",") if c.strip()
+            ]
+        return out
+
+    @field_validator("month")
+    @classmethod
+    def _month(cls, v: str) -> str:
+        return validate_month(v)
+
+    @field_validator("cutoff_date")
+    @classmethod
+    def _cutoff(cls, v: str) -> str:
+        return validate_quote_date(v, "cutoff_date")
+
+    @field_validator("currencies", mode="after")
+    @classmethod
+    def _currencies(cls, v: list[str]) -> list[str]:
+        seen: list[str] = []
+        for raw in v:
+            ccy = validate_ccy(raw, "currencies")
+            if ccy not in seen:
+                seen.append(ccy)
+        if not seen:
+            raise ValueError("currencies must contain at least one currency")
+        return seen
 
 
 QuoteCorrection.model_rebuild()

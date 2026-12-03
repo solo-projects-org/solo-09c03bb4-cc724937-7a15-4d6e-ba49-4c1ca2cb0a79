@@ -52,6 +52,48 @@ CREATE TABLE IF NOT EXISTS quote_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_key
     ON quote_history(month, ticket_no, revision DESC);
+
+-- ------------------------------------------------------------------ --
+-- Quote-day archives (按报价日报送的整份日档).
+-- A day report is the COMPLETE set of tickets submitted for one quote
+-- date; re-reporting the same date replaces the whole document inside
+-- one transaction.  The monthly `quotes` table above is the original
+-- month+ticket interface and stays untouched.
+-- ------------------------------------------------------------------ --
+CREATE TABLE IF NOT EXISTS daily_quote_reports (
+    quote_date    TEXT    PRIMARY KEY,              -- YYYY-MM-DD 报价日
+    month         TEXT    NOT NULL,                -- YYYY-MM, derived
+    ticket_count  INTEGER NOT NULL DEFAULT 0,
+    version       INTEGER NOT NULL DEFAULT 1,       -- +1 on every same-day replace
+    created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS daily_quotes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    quote_date  TEXT    NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,         -- submission order within the day
+    ticket_no   TEXT    NOT NULL,
+    base_ccy    TEXT    NOT NULL,
+    quote_ccy   TEXT    NOT NULL,
+    rate_min    TEXT    NOT NULL,                  -- decimal string, > 0
+    rate_max    TEXT    NOT NULL,                   -- decimal string, >= rate_min
+    UNIQUE (quote_date, ticket_no)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_quotes_date ON daily_quotes(quote_date);
+
+-- Every whole-day document ever submitted, one row per version (audit).
+CREATE TABLE IF NOT EXISTS daily_report_versions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    quote_date    TEXT    NOT NULL,
+    version       INTEGER NOT NULL,
+    ticket_count  INTEGER NOT NULL,
+    payload_json  TEXT    NOT NULL,                 -- exact submitted bundle
+    submitted_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (quote_date, version)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_versions_date
+    ON daily_report_versions(quote_date, version);
 """
 
 
@@ -113,6 +155,21 @@ class Database:
                 raise
             else:
                 c.execute("COMMIT")
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """A deferred read transaction: every SELECT inside sees one committed
+        snapshot (WAL), so a multi-day selection never stitches together
+        archives from different commits even while re-reports land."""
+        c = self.conn()
+        c.execute("BEGIN")
+        try:
+            yield c
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+        else:
+            c.execute("COMMIT")
 
     def close(self) -> None:
         if self._shared is not None:

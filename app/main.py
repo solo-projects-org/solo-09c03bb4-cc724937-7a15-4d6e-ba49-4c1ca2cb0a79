@@ -10,6 +10,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .db import Database
+from .daily_routes import router as daily_router
+from .day_repository import DayReportRepository
+from .day_selection import VerdictCache
 from .models import ValidationFailure
 from .repository import (
     ConcurrentCorrection,
@@ -32,6 +35,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
         database = Database(db_path or _db_path())
         app.state.db = database
         app.state.repo = QuoteRepository(database)
+        # Quote-day archives + content-keyed group verdict cache.
+        app.state.day_repo = DayReportRepository(database)
+        app.state.day_cache = VerdictCache()
         try:
             yield
         finally:
@@ -39,13 +45,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Group FX Closing Trial",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Stores per-month FX quotes by ticket number and computes the minimum "
-            "and maximum CNY net value of a set of multi-currency balances."
+            "and maximum CNY net value of a set of multi-currency balances. "
+            "Additionally accepts whole per-day quote archives and selects the "
+            "nearest usable quote day for month-end closing."
         ),
         lifespan=lifespan,
     )
+    app.include_router(daily_router)
 
     # ------------------------------------------------------------------ #
     # Error mapping: one shape for every failure.
