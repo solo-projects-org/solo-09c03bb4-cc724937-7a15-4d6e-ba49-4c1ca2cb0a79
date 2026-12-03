@@ -1,0 +1,15 @@
+services:
+  fx-trial:
+    build: .
+    image: group-fx-trial:1.0.0
+    container_name: group-fx-trial
+    ports:
+      - "8000:8000"
+    environment:
+      FX_DB_PATH: /data/fx.db
+    volumes:
+      - fx-data:/data
+    restart: unless-stopped
+
+volumes:
+  fx-data:
